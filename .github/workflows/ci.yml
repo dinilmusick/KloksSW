@@ -8,8 +8,11 @@ on:
 
 jobs:
   test:
-    runs-on: macos-14
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Run Swift tests
+      - uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: '5.10'
+      - name: Run tests
         run: swift test
