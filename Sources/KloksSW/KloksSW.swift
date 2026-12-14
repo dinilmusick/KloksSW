@@ -1,4 +1,6 @@
 import Foundation
+import GutSW
+import KrnlSW
 
 public protocol KeyValueStore {
     func get(_ key: String) -> String?
@@ -129,18 +131,36 @@ public struct AuthSession: Equatable, Sendable {
 
 public final class AuthSessionManager {
     private let store: KeyValueStore
+    private let telemetry: TelemetryController?
     private static let keyToken = "kloks.auth.token"
     private static let keyAccountId = "kloks.auth.account_id"
     private static let keyExpiresAt = "kloks.auth.expires_at"
 
-    public init(store: KeyValueStore) {
+    public init(store: KeyValueStore, telemetry: TelemetryController? = nil) {
         self.store = store
+        self.telemetry = telemetry
     }
 
     public func saveSession(_ session: AuthSession) {
         store.put(Self.keyToken, value: session.token)
         store.put(Self.keyAccountId, value: session.accountId)
         store.put(Self.keyExpiresAt, value: String(session.expiresAtEpochMs))
+        telemetry?.record(
+            event: "kloks.auth.saved",
+            requiredLevel: .standard,
+            attributes: ["accountId": session.accountId]
+        )
+    }
+
+    public func saveSessionChecked(_ session: AuthSession) -> GutResult<AuthSession> {
+        if GutStrings.isBlankOrEmpty(session.token) {
+            return .err(GutError(code: "INVALID_SESSION", message: "Session token must not be blank"))
+        }
+        if GutStrings.isBlankOrEmpty(session.accountId) {
+            return .err(GutError(code: "INVALID_SESSION", message: "Session accountId must not be blank"))
+        }
+        saveSession(session)
+        return .ok(session)
     }
 
     public func currentSession(nowEpochMs: Int64) -> AuthSession? {
@@ -151,7 +171,15 @@ public final class AuthSessionManager {
             return nil
         }
         let session = AuthSession(token: token, accountId: accountId, expiresAtEpochMs: expiresAt)
-        return session.isExpired(nowEpochMs: nowEpochMs) ? nil : session
+        if session.isExpired(nowEpochMs: nowEpochMs) {
+            telemetry?.record(
+                event: "kloks.auth.expired",
+                requiredLevel: .detailed,
+                attributes: ["accountId": accountId]
+            )
+            return nil
+        }
+        return session
     }
 
     public func isAuthenticated(nowEpochMs: Int64) -> Bool {
@@ -162,6 +190,7 @@ public final class AuthSessionManager {
         store.remove(Self.keyToken)
         store.remove(Self.keyAccountId)
         store.remove(Self.keyExpiresAt)
+        telemetry?.record(event: "kloks.auth.cleared", requiredLevel: .standard)
     }
 }
 
@@ -187,46 +216,43 @@ public enum UpdateCheckResult: Equatable, Sendable {
 }
 
 public enum UpdateChecker {
-    public static func check(currentVersion: String, manifest: AppUpdateManifest) -> UpdateCheckResult {
-        guard manifest.downloadUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("https://") else {
-            return .invalidManifest("downloadUrl must use https://")
+    public static func check(
+        currentVersion: String,
+        manifest: AppUpdateManifest,
+        telemetry: TelemetryController? = nil
+    ) -> UpdateCheckResult {
+        if case .err(let err) = UrlValidator.validateHttps(manifest.downloadUrl) {
+            return .invalidManifest(err.message)
         }
-        guard let current = parseTriple(currentVersion) else {
-            return .invalidManifest("Invalid currentVersion: \(currentVersion)")
+        let current: Semver
+        switch Semver.parse(currentVersion) {
+        case .ok(let v): current = v
+        case .err(let err): return .invalidManifest(err.message)
         }
-        guard let latest = parseTriple(manifest.latestVersion) else {
-            return .invalidManifest("Invalid latestVersion: \(manifest.latestVersion)")
+        let latest: Semver
+        switch Semver.parse(manifest.latestVersion) {
+        case .ok(let v): latest = v
+        case .err(let err): return .invalidManifest(err.message)
         }
-        guard let minSupported = parseTriple(manifest.minSupportedVersion) else {
-            return .invalidManifest("Invalid minSupportedVersion: \(manifest.minSupportedVersion)")
+        let minSupported: Semver
+        switch Semver.parse(manifest.minSupportedVersion) {
+        case .ok(let v): minSupported = v
+        case .err(let err): return .invalidManifest(err.message)
         }
 
-        if compareTriples(current, minSupported) < 0 {
-            return .mandatoryUpdate(manifest)
+        let result: UpdateCheckResult
+        if current < minSupported {
+            result = .mandatoryUpdate(manifest)
+        } else if current < latest {
+            result = .optionalUpdate(manifest)
+        } else {
+            result = .upToDate
         }
-        if compareTriples(current, latest) < 0 {
-            return .optionalUpdate(manifest)
-        }
-        return .upToDate
-    }
-
-    private static func parseTriple(_ raw: String) -> (Int, Int, Int)? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let stripped = trimmed.hasPrefix("v") ? String(trimmed.dropFirst()) : trimmed
-        let parts = stripped.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 3,
-              let a = Int(parts[0]),
-              let b = Int(parts[1]),
-              let c = Int(parts[2]) else {
-            return nil
-        }
-        return (a, b, c)
-    }
-
-    private static func compareTriples(_ lhs: (Int, Int, Int), _ rhs: (Int, Int, Int)) -> Int {
-        if lhs.0 != rhs.0 { return lhs.0 < rhs.0 ? -1 : 1 }
-        if lhs.1 != rhs.1 { return lhs.1 < rhs.1 ? -1 : 1 }
-        if lhs.2 != rhs.2 { return lhs.2 < rhs.2 ? -1 : 1 }
-        return 0
+        telemetry?.record(
+            event: "kloks.update.checked",
+            requiredLevel: .detailed,
+            attributes: ["current": current.description, "latest": latest.description]
+        )
+        return result
     }
 }
